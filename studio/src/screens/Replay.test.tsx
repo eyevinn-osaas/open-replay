@@ -1,42 +1,48 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { running, apiVersion } = vi.hoisted(() => {
-  const running = {
-    running: true as const,
+const { running, apiVersion, saved } = vi.hoisted(() => {
+  // A replay is two flows (ADR-0013): PGM's, with PRV's under `prv`.
+  const flow = {
     stromUrl: 'http://api.test/strom',
     flowId: 'f1',
     state: 'playing',
     group: 'g1',
-    previewUrl: '',
     programUrl: null,
+    strip: null,
     sources: [],
     cameras: [],
-    previewCamera: null,
     clipPlayers: [],
-    mixer: { program: 0, preview: 1 },
+    mixer: { program: 0 },
     liveMarginMs: 1000,
     srtUri: null,
     outdated: false,
   }
-  return { running, apiVersion: { v: 2 as 1 | 2 | undefined } }
+  const running = { running: true as const, ...flow, prv: { ...flow, flowId: 'f1p', group: 'g1-prv' } }
+  return { running, apiVersion: { v: 2 as 1 | 2 | undefined }, saved: { uri: undefined as string | undefined } }
 })
 
 vi.mock('../lib/replayApi', () => ({
+  prvGroupOf: (g: string) => `${g}-prv`,
   replayStatus: vi.fn().mockResolvedValue(running),
   stopReplay: vi.fn(),
   playlistRun: vi.fn().mockResolvedValue({ running: false }),
 }))
 vi.mock('../lib/replaySetsApi', async (orig) => ({ ...(await orig<typeof import('../lib/replaySetsApi')>()), startReplay: vi.fn() }))
-vi.mock('../lib/replayV3/useReplayV3', () => ({
-  useReplayApi: () => (apiVersion.v ? { version: apiVersion.v, features: [] } : undefined),
-  useOptionalReplayClient: () => null,
-  useReplayClient: () => ({ subscribe: () => () => {}, getView: () => ({ connected: true, motion: { speed: null, live: null, cue: null, ramping: false, ramp: null, cursor: null }, onAir: { behindLiveMs: null, behindLiveEstimateMs: null, ageMs: null }, range: { start: null, liveEdge: null, liveEdgeEstimate: null, end: null }, liveMargin: { ms: null, source: null }, grid: { outputFrameNs: null, sourceFrameNs: null } }) }),
-  useReplayView: (c: { getView: () => unknown }) => c.getView(),
-}))
+vi.mock('../lib/replayV3/useReplayV3', () => {
+  // One client with one view, as the real hook gives: a new object on every render would resubscribe every screen on every render.
+  const view = { connected: true, motion: { speed: null, live: null, cue: null, ramping: false, ramp: null, cursor: null }, onAir: { behindLiveMs: null, behindLiveEstimateMs: null, ageMs: null }, range: { start: null, liveEdge: null, liveEdgeEstimate: null, end: null }, liveMargin: { ms: null, source: null }, grid: { outputFrameNs: null, sourceFrameNs: null } }
+  const client = { subscribe: () => () => {}, getView: () => view }
+  return {
+    useReplayApi: () => (apiVersion.v ? { version: apiVersion.v, features: [] } : undefined),
+    useOptionalReplayClient: () => null,
+    useReplayClient: () => client,
+    useReplayView: (c: { getView: () => unknown }) => c.getView(),
+  }
+})
 vi.mock('../state/store', () => ({
   actions: { setCameras: () => {} },
-  useData: () => ({ settings: {}, marks: [], clips: [], playlists: [], library: { status: 'loading' }, sets: [{ id: 'g1', name: 'Semi-final', gateway: 'tams.test', selector: { kind: 'tags', tags: ['a=b'] }, cameras: {}, createdAt: '' }], setsState: { status: 'ok', error: '' }, outputs: [{ id: 'o1', name: 'Slot 1', uri: 'srt://127.0.0.1:5031?mode=caller' }] }),
+  useData: () => ({ settings: {}, marks: [], clips: [], playlists: [], library: { status: 'loading' }, sets: [{ id: 'g1', name: 'Semi-final', gateway: 'tams.test', selector: { kind: 'tags', tags: ['a=b'] }, cameras: {}, ...(saved.uri ? { outputUri: saved.uri } : {}), createdAt: '' }], setsState: { status: 'ok', error: '' }, outputs: [{ id: 'o1', name: 'Slot 1', uri: 'srt://127.0.0.1:5031?mode=caller' }] }),
 }))
 
 import { resetOverlays } from '../replayPage/overlays/overlayStore'
@@ -52,6 +58,7 @@ class FakeResizeObserver {
 beforeEach(() => {
   vi.stubGlobal('ResizeObserver', FakeResizeObserver)
   apiVersion.v = 2
+  saved.uri = undefined
 })
 afterEach(() => {
   cleanup()
@@ -201,5 +208,36 @@ describe('starting a stopped replay', () => {
     expect(await screen.findByText('The replay was not started: a camera failed the check.')).toBeTruthy()
     expect(screen.getByText('The stream has no recording yet.')).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Start replay' })).toBeTruthy()
+  })
+})
+
+describe('the output of a stopped replay', () => {
+  beforeEach(() => vi.mocked(replayStatus).mockResolvedValue({ running: false }))
+  afterEach(() => vi.mocked(replayStatus).mockResolvedValue(running))
+  const select = async () => (await screen.findByLabelText('Send the program to')) as HTMLSelectElement
+
+  it('preselects the saved output with the saved address', async () => {
+    saved.uri = 'srt://127.0.0.1:5031?mode=caller'
+    render(<Replay groupId="g1" />)
+    expect((await select()).value).toBe('o1')
+    vi.mocked(startReplay).mockResolvedValue({ running: false })
+    fireEvent.click(screen.getByRole('button', { name: 'Start replay' }))
+    await waitFor(() => expect(startReplay).toHaveBeenCalledWith('g1', 'srt://127.0.0.1:5031?mode=caller'))
+  })
+
+  it('offers the saved address as an extra option when no output has it', async () => {
+    saved.uri = 'srt://elsewhere:9'
+    render(<Replay groupId="g1" />)
+    const el = await select()
+    expect(el.selectedOptions[0]!.textContent).toBe('srt://elsewhere:9')
+    expect(el.options).toHaveLength(3)
+  })
+
+  it('shows No output when none is saved, and keeps a choice the operator makes', async () => {
+    render(<Replay groupId="g1" />)
+    const el = await select()
+    expect(el.value).toBe('')
+    fireEvent.change(el, { target: { value: 'o1' } })
+    expect(el.value).toBe('o1')
   })
 })

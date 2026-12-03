@@ -61,13 +61,15 @@ export class MockStrom {
   readonly commands: Record<string, unknown>[] = [];
   /** `item_started` and `ended` as they happened, in order, whether or not they were sent. */
   readonly happened: string[] = [];
-  /** The mixer calls it saw, as `<mixer> preview <input>` and `<mixer> cut <input>`, and what each mixer shows. */
+  /** The cuts of the strip switcher it saw, as `ss cut <input>`. */
   readonly mixerCalls: string[] = [];
   private readonly program = new Map<string, number>();
-  /** The main mixer's preview bus: set by a preview call, and handed the old program by a transition (a take swaps). */
-  private mainPreview: number | undefined;
   dropEvents: boolean;
   private readonly timeScale: number;
+  /** A source switch in progress: how many state reads still report `pending_source`. */
+  pendingStates = 0;
+  /** How many of those were still left when `play` arrived. */
+  pendingAtPlay: number | null = null;
   private readonly features: string[];
   private readonly holdAtEnd: boolean;
   private readonly failSource: string | undefined;
@@ -149,32 +151,26 @@ export class MockStrom {
     if (path === '/api/flows') {
       const flows = new Map<string, { id: string; gst_state: string; blocks: unknown[] }>();
       for (const g of this.groups.values()) {
-        const f = flows.get(g.flowId) ?? { id: g.flowId, gst_state: 'Playing', blocks: [{ id: 'pvw', block_definition_id: 'builtin.vision_mixer', properties: {} }] as unknown[] };
+        const f = flows.get(g.flowId) ?? { id: g.flowId, gst_state: 'Playing', blocks: [] as unknown[] };
         const clip = /-([ab])$/.exec(g.name);
         f.blocks.push({ id: clip ? `clip${clip[1]!.toUpperCase()}` : 'cam1', block_definition_id: 'builtin.media_player', properties: { group: g.name, mode: 'timeline', ...(clip ? {} : { source: 'tams+https://gw.test/flows/cam-flow-1' }) } });
         flows.set(g.flowId, f);
       }
       return send(200, { flows: [...flows.values()] });
     }
-    const mixer = /^\/api\/flows\/[^/]+\/blocks\/(vm|pvw)\/(state|preview|transition)$/.exec(path);
-    if (mixer) {
-      const [, name, what] = mixer as unknown as [string, string, string];
-      let body: Record<string, any> = {};
-      if (req.method !== 'GET') {
+    const strip = /^\/api\/flows\/[^/]+\/blocks\/ss\/(properties|strip-layout)$/.exec(path);
+    if (strip) {
+      if (strip[1] === 'strip-layout') return send(200, { width: 1920, height: 270, columns: 4, rows: 1, tiles: [0, 1, 2, 3].map((i) => ({ input: i, x: i * 480, y: 0, width: 480, height: 270 })) });
+      if (req.method === 'PATCH') {
         let text = '';
         for await (const chunk of req) text += chunk;
-        body = text ? (JSON.parse(text) as Record<string, any>) : {};
+        const input = (JSON.parse(text) as { properties?: { program?: number } }).properties?.program;
+        if (typeof input === 'number') {
+          this.mixerCalls.push(`ss cut ${input}`);
+          this.program.set('ss', input);
+        }
       }
-      if (what === 'preview') {
-        this.mixerCalls.push(`${name} preview ${body['source']?.input}`);
-        if (name === 'vm') this.mainPreview = body['source']?.input;
-      }
-      if (what === 'transition') {
-        this.mixerCalls.push(`${name} cut ${body['to_input']}`);
-        if (name === 'vm' && typeof body['from_input'] === 'number') this.mainPreview = body['from_input'];
-        this.program.set(name, body['to_input']);
-      }
-      return send(200, { program_input: this.program.get(name) ?? 0, preview_input: name === 'vm' ? (this.mainPreview ?? 1) : 1 });
+      return send(200, { block_id: 'ss', properties: { program: this.program.get('ss') ?? 0 } });
     }
     const g = this.find(path);
     if (!g) return send(404, { error: 'no such group' });
@@ -206,7 +202,7 @@ export class MockStrom {
       time_domain: 'tai',
       range: { start: t('1'), live_edge: t(this.liveEdge) },
       // The angle shows the source of the last cue, else its placeholder: the first camera.
-      angles: [{ block: /-([ab])$/.test(g.name) ? `clip${/-([ab])$/.exec(g.name)![1]!.toUpperCase()}` : 'cam1', source: g.current?.source ?? g.lastSource ?? 'tams+https://gw.test/flows/cam-flow-1' }],
+      angles: [{ block: /-([ab])$/.test(g.name) ? `clip${/-([ab])$/.exec(g.name)![1]!.toUpperCase()}` : 'cam1', source: g.current?.source ?? g.lastSource ?? 'tams+https://gw.test/flows/cam-flow-1', pending_source: this.pendingStates > 0 && this.pendingStates-- > 0 ? 'tams+https://gw.test/flows/next' : null }],
       // `motion` is null until there is media. The cue is {in, out, end_action} with `in` and `out` as instants {t}, as Strom gives them.
       motion: g.current
         ? { speed: g.playing ? g.current.speed : 0, live: false, cursor: { at: t(this.cursorOf(g)) }, cue: { in: t(g.current.in), out: t(g.current.out), end_action: g.current.end_action }, ramp: null }
@@ -244,6 +240,7 @@ export class MockStrom {
       case 'play': {
         if (!g.current) return { status: 409, error: 'conflict', message: 'nothing is cued' };
         g.current.speed = typeof cmd['speed'] === 'number' ? cmd['speed'] : 1;
+        this.pendingAtPlay = this.pendingStates;
         this.start(g);
         return null;
       }
@@ -263,6 +260,8 @@ export class MockStrom {
         g.cursor = BigInt(to);
         return null;
       }
+      case 'source': // another source for the angle: the cue, the cursor and the play state stay
+        return typeof cmd['source'] === 'string' ? null : { status: 400, error: 'invalid', message: 'source is required' };
       case 'pause': // speed 0 where the cursor is: the cue, the position and the queue stay
         this.halt(g);
         return null;
@@ -271,10 +270,15 @@ export class MockStrom {
         g.current = null;
         g.queue = [];
         g.live = true;
+        // Strom's `live` event, with the command's own ref (not part of `happened`: it is not a clip's event).
+        for (const sock of g.sockets) if (sock.readyState === 1) sock.send(JSON.stringify({ type: 'event', event: 'live', cause: 'live', client_ref: 'op-1', event_seq: ++g.seq }));
         return null;
       case 'uncue': // drops the cue and keeps the queue, as Strom does today
         this.halt(g);
         g.current = null;
+        return null;
+      case 'follow': // the cameras group takes the clip group's playhead (recorded: nothing else is simulated)
+      case 'unfollow':
         return null;
       default:
         return { status: 400, error: 'invalid', message: `unknown cmd ${String(cmd['cmd'])}` };

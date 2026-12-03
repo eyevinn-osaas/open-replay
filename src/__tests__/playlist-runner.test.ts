@@ -49,6 +49,15 @@ describe('playlist runner against the mock Strom', () => {
     expect(runner.status()).toMatchObject({ state: 'finished', total: 3, index: 2 });
   });
 
+  it('is stopped, not failed, when the operator takes the player live', async () => {
+    const runner = new PlaylistRunner(link(), items, { pollMs: 0 });
+    await runner.start();
+    await strom.request(`/api/replay/f1/${GROUP}/command`, { method: 'POST', json: { cmd: 'live' } });
+    await until(() => runner.status().state !== 'running');
+    expect(runner.status()).toMatchObject({ state: 'stopped' });
+    expect(runner.status().error).toBeUndefined();
+  });
+
   it('sends each item with its own source, range and speed, and holds the last frame', async () => {
     const runner = new PlaylistRunner(link(), items, { pollMs: 0 });
     await runner.start();
@@ -147,7 +156,10 @@ describe('what the link reads from Strom', () => {
 
   it('reads the cursor and the cue\'s in and out as the instants Strom gives them', () => {
     const body = { queue: { clip_ref: 'r-1', waiting: 0 }, motion: { speed: 0, cursor: { at: { t: '150', utc: 'x' } }, cue: { in: { t: '100', utc: 'x' }, out: { t: '200', utc: 'x' }, end_action: 'freeze' } } };
-    expect(readClipState(body)).toEqual({ currentRef: 'r-1', queued: 0, speed: 0, cursor: '150', cueIn: '100', cueOut: '200' });
+    expect(readClipState(body)).toEqual({ currentRef: 'r-1', queued: 0, speed: 0, cursor: '150', cueIn: '100', cueOut: '200', switching: false });
+    // A player that is still switching to a new source reports `pending_source`; once it has the frame that is null again.
+    expect(readClipState({ ...body, angles: [{ block: 'clipA', pending_source: 'tams+https://gw/flows/x' }] }).switching).toBe(true);
+    expect(readClipState({ ...body, angles: [{ block: 'clipA', pending_source: null }] }).switching).toBe(false);
     expect(readClipState({ motion: { speed: 1, cue: { in: '100', out: '200' } } })).toMatchObject({ cursor: null, cueIn: null, cueOut: null }); // plain strings are not Strom's shape
   });
 
@@ -156,6 +168,7 @@ describe('what the link reads from Strom', () => {
     expect(readEvent('{"type":"event","event_seq":41,"event":"ended","cause":"cue_end","client_ref":"clip-17"}')).toMatchObject({ type: 'ended', clientRef: 'clip-17' });
     expect(readEvent('{"type":"event","event":"source_failed","client_ref":"clip-19"}')).toMatchObject({ type: 'source_failed' });
     expect(readEvent('{"type":"event","event":"ended"}')).toMatchObject({ clientRef: null }); // no client_ref when none was given
+    expect(readEvent('{"type":"event","event":"live","client_ref":"tijzv-5"}')).toMatchObject({ type: 'live', clientRef: 'tijzv-5' });
     expect(readEvent('{"type":"event","event":"source_changed","client_ref":"x"}')).toBeNull();
     expect(readEvent('{"type":"lagged"}')).toBe('lagged');
     expect(readEvent('{"type":"ended","client_ref":"r-1"}')).toBeNull(); // the old shape

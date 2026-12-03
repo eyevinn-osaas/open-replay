@@ -34,9 +34,11 @@ export interface ClipPlayerState {
   /** The cue's in and out (`motion.cue.in.t`, `motion.cue.out.t`). */
   cueIn: string | null;
   cueOut: string | null;
+  /** Strom is still switching the player to a new source (`pending_source`): it shows its last picture until the new one is decoded. */
+  switching?: boolean;
 }
 
-export type LinkEvent = { type: 'item_started' | 'ended' | 'source_failed'; clientRef: string | null; seq: number | null };
+export type LinkEvent = { type: 'item_started' | 'ended' | 'source_failed' | 'live'; clientRef: string | null; seq: number | null };
 
 /** The runner's view of one clip player. */
 export interface ReplayLink {
@@ -53,6 +55,8 @@ export interface ReplayLink {
   /** Stop where it is: drop the queue and the cue. */
   stop(): Promise<void>;
   state(): Promise<ClipPlayerState>;
+  /** Wait until a cue's source is decoded, so a `play` right after starts on the clip's first frame. Gives up quietly after a few seconds. */
+  settle?(): Promise<void>;
   /** Events as they come; `onResync` is called when some may have been missed (a reconnect, or Strom saying so). Returns an unsubscribe. */
   subscribe(onEvent: (e: LinkEvent) => void, onResync: () => void): () => void;
 }
@@ -168,6 +172,7 @@ export class PlaylistRunner {
     try {
       const first = this.itemAt(this.startIndex);
       await this.link.cue(first);
+      await this.link.settle?.();
       this.sent = this.startIndex + 1;
       await this.link.play(first.speed);
       this.startedN = this.startIndex; // playing now; its item_started event may or may not come first
@@ -222,6 +227,7 @@ export class PlaylistRunner {
       }
       const it = this.itemAt(n + 1); // loop: the first entry again, whatever the start index was
       await this.link.cue(it);
+      await this.link.settle?.();
       this.sent = n + 2;
       await this.link.play(it.speed);
       this.startedN = n + 1;
@@ -317,6 +323,14 @@ export class PlaylistRunner {
 
   private onEvent(e: LinkEvent): void {
     if (this.state !== 'running' || this.moving) return;
+    // The player went live by someone else's command (the operator's Back to live): that ends the run, and Strom drops the queue with
+    // it, so the items it was about to switch to are not failures. Our own `live` is only sent when the run is not running.
+    if (e.type === 'live') {
+      this.state = 'stopped';
+      this.cleanup();
+      this.changed();
+      return;
+    }
     const n = this.parse(e.clientRef);
     if (n === null) return;
     if (e.type === 'source_failed') {

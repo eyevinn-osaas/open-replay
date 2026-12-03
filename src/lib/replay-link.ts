@@ -7,7 +7,7 @@ import type { StromClient } from './strom.js';
  *
  * The queue commands are Strom's (ADR-0002), as its author confirmed on 2026-11-27 for `feat/open-replay-integration`
  * at 15390f51: `cue {source, in, out, end_action, client_ref}`, `cue_next` with the same fields plus `speed`, events
- * `{type: "event", event: "item_started" | "ended" | "source_failed" | ..., client_ref, event_seq}`, and a state
+ * `{type: "event", event: "item_started" | "ended" | "source_failed" | "live" | ..., client_ref, event_seq}`, and a state
  * with `queue.clip_ref` and `queue.waiting`. This file is the only place that knows those names.
  */
 export class StromReplayLink implements ReplayLink {
@@ -40,6 +40,11 @@ export class StromReplayLink implements ReplayLink {
     return this.command({ cmd: 'seek', to: { t } });
   }
 
+  /** Point the player at another source where it is: the cue, the cursor and the play state stay (Strom's `source`). */
+  switchSource(source: string): Promise<void> {
+    return this.command({ cmd: 'source', source });
+  }
+
   play(speed: number): Promise<void> {
     return this.command({ cmd: 'play', speed });
   }
@@ -65,6 +70,20 @@ export class StromReplayLink implements ReplayLink {
     await this.command({ cmd: 'clear_queue' });
     await this.command({ cmd: 'uncue' });
     await this.command({ cmd: 'pause' });
+  }
+
+  /**
+   * Strom's `cue {source}` returns at once; the player then fetches and decodes the new source and shows its last picture until it
+   * has the frame. A `play` sent before that runs the clip's clock while the old picture is still on screen, so the clip starts late.
+   * This waits until the switch is done. It gives up after `timeoutMs` (Strom itself gives up at 10 s) and does not fail.
+   */
+  async settle(timeoutMs = 8000, pollMs = 100): Promise<void> {
+    const until = Date.now() + timeoutMs;
+    while (Date.now() < until) {
+      const s = await this.state().catch(() => null);
+      if (!s?.switching) return;
+      await new Promise((r) => setTimeout(r, pollMs));
+    }
   }
 
   async state(): Promise<ClipPlayerState> {
@@ -112,7 +131,9 @@ export function readClipState(body: Record<string, unknown>): ClipPlayerState {
   const q = obj(body['queue']);
   const motion = obj(body['motion']);
   const cue = obj(motion?.['cue']);
+  const angles = Array.isArray(body['angles']) ? (body['angles'] as unknown[]) : [];
   return {
+    switching: angles.some((a) => obj(a)?.['pending_source'] != null),
     currentRef: str(q?.['clip_ref']),
     queued: num(q?.['waiting']),
     speed: num(motion?.['speed']),
@@ -140,6 +161,6 @@ export function readEvent(text: string): LinkEvent | 'lagged' | null {
   if (str(m['type']) === 'lagged') return 'lagged';
   if (str(m['type']) !== 'event') return null;
   const event = str(m['event']);
-  if (event === 'item_started' || event === 'ended' || event === 'source_failed') return { type: event, clientRef: str(m['client_ref']), seq: num(m['event_seq']) };
+  if (event === 'item_started' || event === 'ended' || event === 'source_failed' || event === 'live') return { type: event, clientRef: str(m['client_ref']), seq: num(m['event_seq']) };
   return null;
 }

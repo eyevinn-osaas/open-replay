@@ -106,7 +106,7 @@ describe('resolveCameras', () => {
     expect((await resolveCameras(store({ [`/flows?tag.production=${PRODUCTION}`]: [] }), productionSet)).problems).toEqual(['No stream in the store carries this tag.']);
     const flows = Array.from({ length: 15 }, (_, i) => multi(`f${i}`, i, `Cam ${i}`));
     const { problems } = await resolveCameras(store({ [`/flows?tag.production=${PRODUCTION}`]: flows }), productionSet);
-    expect(problems[0]).toMatch(/at most 14 cameras; this set has 15/);
+    expect(problems[0]).toMatch(/at most 10 cameras; this set has 15/);
   });
 });
 
@@ -247,7 +247,7 @@ const SRT = 'srt://127.0.0.1:5030?mode=caller';
 /** A Strom that records what it is asked, answers a flow list from what was created, and reports a moving group so the live call ends at once. */
 function fakeStrom() {
   const calls: { path: string; method: string; json?: unknown }[] = [];
-  let created: { blocks: unknown[] } | null = null;
+  const created: { id: string; blocks: unknown[] }[] = [];
   const strom = {
     url: 'http://strom.test',
     authHeaders: {},
@@ -255,10 +255,12 @@ function fakeStrom() {
       const method = init?.method ?? 'GET';
       calls.push({ path, method, json: init?.json });
       if (path === '/api/flows' && method === 'POST') {
-        created = init!.json as { blocks: unknown[] };
-        return { ok: true, status: 200, body: { flow: { id: 'flow-1' } } };
+        const id = `flow-${created.length + 1}`;
+        created.push({ id, blocks: (init!.json as { blocks: unknown[] }).blocks });
+        return { ok: true, status: 200, body: { flow: { id } } };
       }
-      if (path === '/api/flows') return { ok: true, status: 200, body: { flows: created ? [{ id: 'flow-1', gst_state: 'Playing', blocks: created.blocks }] : [] } };
+      if (path === '/api/flows') return { ok: true, status: 200, body: { flows: created.map((f) => ({ id: f.id, gst_state: 'Playing', blocks: f.blocks })) } };
+      if (path.endsWith('/strip-layout')) return { ok: true, status: 200, body: { width: 960, height: 270, columns: 2, rows: 1, tiles: [0, 1].map((i) => ({ input: i, x: i * 480, y: 0, width: 480, height: 270 })) } };
       return { ok: true, status: 200, body: { program_input: 0, preview_input: 1, range: { start: { t: '1' }, live_edge: { t: '9' } }, motion: { speed: 1, live: true, cursor: { at: { t: '5' } } } } };
     },
   } as unknown as StromClient;
@@ -284,7 +286,7 @@ describe('replay set routes', () => {
     expect(set).toMatchObject({ name: 'Cup final', gateway: 'tams.test', selector: { kind: 'tags', tags: [`production=${PRODUCTION}`] }, cameras: {} });
     expect(set.id).toMatch(/^rs-[0-9a-f]{8}$/);
     const patched = await app.inject({ method: 'PATCH', url: `/api/v1/replay-sets/${set.id}`, payload: { name: 'Final', cameras: { video_in_0: { label: 'Wide', offsetMs: 120 } }, selector: { kind: 'tags', tags: ['x=y'] } } });
-    expect(patched.json()).toMatchObject({ name: 'Final', selector: { kind: 'tags', tags: [`production=${PRODUCTION}`] }, cameras: { video_in_0: { label: 'Wide', offsetMs: 120 } } });
+    expect(patched.json()).toMatchObject({ name: 'Final', selector: { kind: 'tags', tags: ['x=y'] }, cameras: { video_in_0: { label: 'Wide', offsetMs: 120 } } });
     expect((await app.inject('/api/v1/replay-sets')).json()).toHaveLength(1);
     expect((await app.inject({ method: 'PATCH', url: `/api/v1/replay-sets/${set.id}`, payload: { name: 'x', rev: 'stale' } })).statusCode).toBe(409);
     expect((await app.inject({ method: 'DELETE', url: `/api/v1/replay-sets/${set.id}` })).statusCode).toBe(204);
@@ -328,6 +330,99 @@ describe('replay set routes', () => {
   });
 });
 
+describe('a replay set keeps its output and can change its sources', () => {
+  const OUT = 'srt://receiver.example.net:5031';
+  const patch = (app: Awaited<ReturnType<typeof buildServer>>, id: string, payload: object) => app.inject({ method: 'PATCH', url: `/api/v1/replay-sets/${id}`, payload });
+  const make = (app: Awaited<ReturnType<typeof buildServer>>, extra: object = {}) =>
+    app.inject({ method: 'POST', url: '/api/v1/replay-sets', payload: { name: 'Cup final', selector: { kind: 'tags', tags: [`production=${PRODUCTION}`] }, ...extra } });
+
+  it('returns outputUri from POST and GET, and leaves it out when there is none', async () => {
+    const app = await buildServer(base, fakeDb(), services(twoCameras()));
+    const res = await make(app, { outputUri: OUT });
+    expect(res.statusCode).toBe(201);
+    const set = res.json();
+    expect(set.outputUri).toBe(OUT);
+    expect((await app.inject(`/api/v1/replay-sets/${set.id}`)).json().outputUri).toBe(OUT);
+    expect((await app.inject('/api/v1/replay-sets')).json()[0].outputUri).toBe(OUT);
+    const plain = (await make(app)).json();
+    expect(plain).not.toHaveProperty('outputUri');
+    expect((await app.inject(`/api/v1/replay-sets/${plain.id}`)).json()).not.toHaveProperty('outputUri');
+  });
+
+  it('answers 400 to an outputUri that is not an SRT address or is over 500 characters', async () => {
+    const app = await buildServer(base, fakeDb(), services(twoCameras()));
+    expect((await make(app, { outputUri: 'http://x' })).statusCode).toBe(400);
+    expect((await make(app, { outputUri: `srt://h/${'a'.repeat(500)}` })).statusCode).toBe(400);
+    const set = (await make(app, { outputUri: OUT })).json();
+    expect((await patch(app, set.id, { outputUri: 'http://x' })).statusCode).toBe(400);
+    expect((await app.inject(`/api/v1/replay-sets/${set.id}`)).json().outputUri).toBe(OUT);
+  });
+
+  it('sets, changes and removes the output with PATCH; null removes it and the GET leaves the field out', async () => {
+    const app = await buildServer(base, fakeDb(), services(twoCameras()));
+    const set = (await make(app)).json();
+    expect((await patch(app, set.id, { outputUri: OUT })).json().outputUri).toBe(OUT);
+    expect((await patch(app, set.id, { name: 'Renamed' })).json().outputUri).toBe(OUT);
+    const removed = await patch(app, set.id, { outputUri: null });
+    expect(removed.statusCode).toBe(200);
+    expect(removed.json()).not.toHaveProperty('outputUri');
+    expect((await app.inject(`/api/v1/replay-sets/${set.id}`)).json()).not.toHaveProperty('outputUri');
+  });
+
+  it('changes the selector with PATCH, keeps the camera edits, and resolve then finds the new selector\'s cameras', async () => {
+    const s = store({
+      [`/flows?tag.production=${PRODUCTION}`]: [multi('f-b', 1, 'Cam B'), multi('f-a', 0, 'Cam A')],
+      '/flows?tag.other=1': [multi('f-c', 0, 'Cam C')],
+      '/flows/f-a': multi('f-a', 0, 'Cam A'), '/flows/f-b': multi('f-b', 1, 'Cam B'), '/flows/f-c': multi('f-c', 0, 'Cam C'),
+      '/flows/f-a-v': member('f-a', 1280, 720), '/flows/f-b-v': member('f-b', 1280, 720), '/flows/f-c-v': member('f-c', 1280, 720),
+      '/flows/f-a/segments?limit=1&reverse_order=true': seg(2000), '/flows/f-b/segments?limit=1&reverse_order=true': seg(2000), '/flows/f-c/segments?limit=1&reverse_order=true': seg(2000),
+    });
+    const app = await buildServer(base, fakeDb(), services(s));
+    const set = (await make(app, { cameras: { video_in_0: { label: 'Wide' } } })).json();
+    expect((await app.inject({ method: 'POST', url: `/api/v1/replay-sets/${set.id}/resolve` })).json().cameras).toHaveLength(2);
+    const res = await patch(app, set.id, { selector: { kind: 'tags', tags: ['other=1'] } });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ selector: { kind: 'tags', tags: ['other=1'] }, cameras: { video_in_0: { label: 'Wide' } }, gateway: 'tams.test' });
+    const resolved = (await app.inject({ method: 'POST', url: `/api/v1/replay-sets/${set.id}/resolve` })).json();
+    expect(resolved.cameras.map((c: { flowId: string; label: string }) => [c.flowId, c.label])).toEqual([['f-c', 'Wide']]);
+    const eps = await patch(app, set.id, { selector: { kind: 'endpoints', flowIds: ['f-a'] } });
+    expect(eps.json().selector).toEqual({ kind: 'endpoints', flowIds: ['f-a'] });
+  });
+
+  it('answers 400 to an invalid selector and changes nothing', async () => {
+    const app = await buildServer(base, fakeDb(), services(twoCameras()));
+    const set = (await make(app, { outputUri: OUT })).json();
+    expect((await patch(app, set.id, { selector: { kind: 'tags', tags: [] } })).statusCode).toBe(400);
+    expect((await patch(app, set.id, { selector: { kind: 'endpoints', flowIds: Array.from({ length: 15 }, (_, i) => `f${i}`) } })).statusCode).toBe(400);
+    expect((await app.inject(`/api/v1/replay-sets/${set.id}`)).json()).toEqual(set);
+  });
+
+  it('starts without an output when no srtUri is sent (an empty body), even when the set has an outputUri', async () => {
+    const { strom, calls } = fakeStrom();
+    const app = await buildServer(base, fakeDb(), services(twoCameras(), { strom, oscAccessToken: 'tok', prvRetryMs: 0 }));
+    const set = (await make(app, { outputUri: OUT })).json();
+    const res = await app.inject({ method: 'PUT', url: `/api/v1/replay-sets/${set.id}/playback`, payload: {} });
+    expect(res.statusCode).toBe(200);
+    const built = calls.find((c) => c.path === '/api/flows' && c.method === 'POST')!.json as { blocks: { id: string }[] };
+    expect(built.blocks.map((b) => b.id)).not.toContain('srt_air');
+    expect(JSON.stringify(calls)).not.toContain('receiver.example.net');
+  });
+
+  it('lists, resolves and starts a set stored before outputUri existed, as before', async () => {
+    const db = fakeDb();
+    await (db.docs as unknown as { insert: (d: object) => Promise<unknown> }).insert({ _id: 'rs-old', type: 'replay-set', name: 'Old', gateway: 'tams.test', selector: { kind: 'tags', tags: [`production=${PRODUCTION}`] }, cameras: {}, createdAt: 'x', updatedAt: 'x' });
+    const { strom, calls } = fakeStrom();
+    const app = await buildServer(base, db, services(twoCameras(), { strom, oscAccessToken: 'tok', prvRetryMs: 0 }));
+    const listed = (await app.inject('/api/v1/replay-sets')).json();
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).not.toHaveProperty('outputUri');
+    expect((await app.inject({ method: 'POST', url: '/api/v1/replay-sets/rs-old/resolve' })).json()).toMatchObject({ ok: true });
+    const res = await app.inject({ method: 'PUT', url: '/api/v1/replay-sets/rs-old/playback', payload: { srtUri: SRT } });
+    expect(res.statusCode).toBe(200);
+    expect(calls.some((c) => c.path === '/api/flows' && c.method === 'POST')).toBe(true);
+  });
+});
+
 describe('a replay that is not kept', () => {
   it('is saved by default, can be made without being kept, and can be kept later', async () => {
     const app = await buildServer(base, fakeDb(), services(twoCameras()));
@@ -342,7 +437,7 @@ describe('a replay that is not kept', () => {
 });
 
 describe('starting a replay from a set', () => {
-  const ready = { oscAccessToken: 'tok', prvRetryMs: 0 };
+  const ready = { oscAccessToken: 'tok' };
 
   it('answers 503 without Strom', async () => {
     const app = await buildServer(base, fakeDb(), services(twoCameras()));
@@ -420,17 +515,41 @@ describe('starting a replay from a set', () => {
     }
   });
 
-  it('puts the second camera in PRV on clip player B once the replay can play, so PRV has a time of its own from the start', async () => {
+  it('starts a PRV flow too: the same cameras in a replay group of its own, and no SRT output', async () => {
+    const { strom, calls } = fakeStrom();
+    const app = await buildServer(base, fakeDb(), services(twoCameras(), { strom, ...ready }));
+    const set = (await create(app)).json();
+    expect((await app.inject({ method: 'PUT', url: `/api/v1/replay-sets/${set.id}/playback`, payload: { srtUri: SRT } })).statusCode).toBe(200);
+    const built = calls.filter((c) => c.path === '/api/flows' && c.method === 'POST').map((c) => c.json as { name: string; blocks: { id: string; properties: Record<string, unknown> }[] });
+    expect(built.map((f) => f.name)).toEqual(['Open Replay: Cup final', 'Open Replay: Cup final (PRV)']);
+    const prv = built[1]!;
+    expect(prv.blocks.find((b) => b.id === 'cam2')!.properties['source']).toBe('tams+https://tams.test/flows/f-b');
+    expect(prv.blocks.find((b) => b.id === 'cam1')!.properties['group']).toBe(`studio-${set.id}-prv`);
+    expect(prv.blocks.map((b) => b.id)).not.toContain('srt_air');
+    expect(calls.some((c) => c.path === '/api/flows/flow-2/start' && c.method === 'POST')).toBe(true);
+    // Both flows can be asked about by group id: PRV's by the id with the suffix, with the same camera keys.
+    const status = (await app.inject(`/api/v1/groups/${set.id}-prv/playback`)).json();
+    expect(status).toMatchObject({ running: true, flowId: 'flow-2', srtUri: null, outdated: false });
+    expect(status.cameras.map((c: { key: string | null }) => c.key)).toEqual(['video_in_0', 'video_in_1']);
+  });
+
+  it('takes the PGM flow down again when the PRV flow cannot be started', async () => {
+    const { strom, calls } = fakeStrom();
+    const real = strom.request.bind(strom);
+    (strom as unknown as { request: typeof strom.request }).request = async (path, init) => (path === '/api/flows/flow-2/start' ? { ok: false, status: 500, body: {} } : real(path, init));
+    const app = await buildServer(base, fakeDb(), services(twoCameras(), { strom, ...ready }));
+    const set = (await create(app)).json();
+    expect((await app.inject({ method: 'PUT', url: `/api/v1/replay-sets/${set.id}/playback`, payload: { srtUri: SRT } })).statusCode).toBeGreaterThanOrEqual(500);
+    expect(calls.some((c) => c.path === '/api/flows/flow-1' && c.method === 'DELETE')).toBe(true);
+  });
+
+  it('stops both flows when the replay is stopped, from either id', async () => {
     const { strom, calls } = fakeStrom();
     const app = await buildServer(base, fakeDb(), services(twoCameras(), { strom, ...ready }));
     const set = (await create(app)).json();
     await app.inject({ method: 'PUT', url: `/api/v1/replay-sets/${set.id}/playback`, payload: { srtUri: SRT } });
-    const cueOnB = () => calls.find((c) => c.method === 'POST' && c.path.endsWith(`/studio-${set.id}-b/command`) && (c.json as { cmd?: string }).cmd === 'cue');
-    // The start waits two seconds before it first looks at the replay (goLiveWhenReady), then puts PRV on a camera.
-    await vi.waitFor(() => expect(cueOnB()).toBeDefined(), { timeout: 6000 });
-    expect(cueOnB()!.json).toMatchObject({ cmd: 'cue', source: 'tams+https://tams.test/flows/f-b', client_ref: 'prv-camera-1' });
-    // ... and clip player B is put in the preview mixer, input 3 after two cameras and clip player A.
-    await vi.waitFor(() => expect(calls.some((c) => c.path.includes('/blocks/pvw/transition') && (c.json as { to_input?: number }).to_input === 3)).toBe(true));
+    expect((await app.inject({ method: 'DELETE', url: `/api/v1/groups/${set.id}/playback` })).statusCode).toBe(200);
+    expect(calls.filter((c) => c.method === 'DELETE').map((c) => c.path).sort()).toEqual(['/api/flows/flow-1', '/api/flows/flow-2']);
   });
 
   it('gives no camera keys once the running flow is not the one the set started', async () => {

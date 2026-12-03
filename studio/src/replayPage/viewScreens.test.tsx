@@ -124,12 +124,12 @@ describe('the page: switch and active screen', () => {
     expect(kids[2]!.id).toBe('layout')
     expect(kids[3]!.className).toBe('sp')
   })
-  it('starts with both toggles lit, PGM active, and shows both screens', () => {
+  it('starts with both toggles lit, PRV active, and shows both screens', () => {
     const { container } = page()
     expect(on()).toEqual(['PRV', 'PGM'])
     expect(vid(container, 'vid2')).toBeTruthy()
-    expect(vid(container, 'vid').className).toContain('act')
-    expect(vid(container, 'vid2').className).not.toContain('act')
+    expect(vid(container, 'vid2').className).toContain('act')
+    expect(vid(container, 'vid').className).not.toContain('act')
   })
   it.each(['both', 'prv', 'pgm'] as const)('restores a saved %s after a remount', (m) => {
     localStorage.setItem('open-replay.replay.view', m)
@@ -144,7 +144,7 @@ describe('the page: switch and active screen', () => {
     const { container } = page()
     expect(on()).toEqual(['PRV'])
     expect(vid(container, 'vid2')).toBeTruthy()
-    expect(container.querySelector('#vid')).toBeNull()
+    expect(container.querySelector<HTMLElement>('#vid')?.style.display).toBe('none')
     fireEvent.click(seg(container).getByText('PGM'))
     expect(localStorage.getItem('open-replay.replay.view')).toBe('both')
   })
@@ -152,14 +152,14 @@ describe('the page: switch and active screen', () => {
     const { container } = page()
     const s = seg(container)
     fireEvent.click(s.getByText('PGM'))
-    expect(container.querySelector('#vid')).toBeNull()
+    expect(container.querySelector<HTMLElement>('#vid')?.style.display).toBe('none')
     expect(vid(container, 'vid2').className).toContain('act')
     fireEvent.click(s.getByText('PGM'))
     expect(on()).toEqual(['PRV', 'PGM'])
     expect(vid(container, 'vid').className).toContain('act')
     expect(vid(container, 'vid2').className).not.toContain('act')
     fireEvent.click(s.getByText('PRV'))
-    expect(container.querySelector('#vid2')).toBeNull()
+    expect(container.querySelector<HTMLElement>('#vid2')?.style.display).toBe('none')
     fireEvent.click(s.getByText('PRV'))
     expect(vid(container, 'vid2').className).toContain('act')
     expect(vid(container, 'vid').className).not.toContain('act')
@@ -171,7 +171,7 @@ describe('the page: switch and active screen', () => {
     const again = page()
     fireEvent.click(seg(again.container).getByText('PGM'))
     expect(on()).toEqual(['PGM'])
-    expect(again.container.querySelector('#vid2')).toBeNull()
+    expect(again.container.querySelector<HTMLElement>('#vid2')?.style.display).toBe('none')
     expect(container).toBeTruthy()
   })
   it('makes a screen active on pointer down, but not on a button inside it', () => {
@@ -188,7 +188,7 @@ describe('the page: switch and active screen', () => {
 describe('the screens', () => {
   it('shows PRV on the left and PGM on the right, with the label on each', () => {
     const { container } = viewer()
-    const ids = [...container.querySelectorAll('.rp-vid')].map((e) => e.id)
+    const ids = [...container.querySelectorAll<HTMLElement>('.rp-vid')].filter((e) => e.style.display !== 'none').map((e) => e.id)
     expect(ids).toEqual(['vid2', 'vid'])
     expect(within(vid(container, 'vid2')).getByText('PRV')).toBeTruthy()
     expect(within(vid(container, 'vid')).getByText('PGM')).toBeTruthy()
@@ -239,10 +239,14 @@ describe('the screens', () => {
 })
 
 describe('useViewScreens', () => {
-  it('is Both with PGM active by default', () => {
+  it('is Both with PRV active by default', () => {
     const { result } = renderHook(useViewScreens)
     expect(result.current.mode).toBe('both')
-    expect(result.current.active).toBe('pgm')
+    expect(result.current.active).toBe('prv')
+  })
+  it('keeps the saved PGM alone as the active one, so a saved choice is not overridden', () => {
+    localStorage.setItem('open-replay.replay.view', 'pgm')
+    expect(renderHook(useViewScreens).result.current.active).toBe('pgm')
   })
   it('starts on the saved screen alone, as the active one', () => {
     localStorage.setItem('open-replay.replay.view', 'prv')

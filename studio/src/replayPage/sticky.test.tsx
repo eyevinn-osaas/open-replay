@@ -10,11 +10,12 @@ import type { Clip, Playlist } from '../model'
 vi.mock('../components/WhepVideo', () => ({ WhepVideo: ({ url }: { url: string }) => <video data-url={url} /> }))
 vi.mock('./overlays', async (orig) => ({ ...(await orig<typeof import('./overlays')>()), toast: vi.fn() }))
 import { toast } from './overlays'
+import { stripFor } from './testStrip'
 
 const sources = [
-  { index: 0, label: 'Camera 1', url: 'u0' },
-  { index: 1, label: 'Camera 2', url: 'u1' },
-  { index: 2, label: 'Camera 3', url: 'u2' },
+  { index: 0, label: 'Camera 1' },
+  { index: 1, label: 'Camera 2' },
+  { index: 2, label: 'Camera 3' },
 ]
 const calls: string[] = []
 const saved: string[] = []
@@ -22,9 +23,7 @@ const saved: string[] = []
 beforeEach(() => {
   calls.length = 0
   saved.length = 0
-  vi.spyOn(replayApi, 'cutToProgram').mockImplementation(async (_g, i) => (calls.push(`cut ${i}`), { program: i, preview: null }))
-  vi.spyOn(replayApi, 'setPreview').mockImplementation(async (_g, i) => (calls.push(`preview ${i}`), { program: null, preview: i }))
-  vi.spyOn(replayApi, 'previewCameraAt').mockImplementation(async (_g, i) => (calls.push(`prv camera ${i}`), { player: 'b' as const, source: i, at: '1', playing: true }))
+  vi.spyOn(replayApi, 'cutToProgram').mockImplementation(async (_g, i) => (calls.push(`cut ${i}`), { program: i }))
   vi.mocked(toast).mockClear()
 })
 afterEach(() => {
@@ -41,7 +40,7 @@ const key = (k: string) => act(() => void window.dispatchEvent(new KeyboardEvent
 
 describe('a playlist entry playing on PGM (owner decision on #57: save only)', () => {
   it('saves the entry camera, leaves the picture alone and says it applies from the next play', async () => {
-    render(<Angles groupId="g" sources={sources} program={0} sticky={entry(0)} />)
+    render(<Angles groupId="g" sources={sources} strip={stripFor(sources)} program={0} sticky={entry(0)} />)
     fireEvent.click(tile(2))
     await waitFor(() => expect(toast).toHaveBeenCalledWith('Clip 3 in Goals: Camera 3, from the next play'))
     expect(saved).toEqual(['entry 2'])
@@ -51,14 +50,14 @@ describe('a playlist entry playing on PGM (owner decision on #57: save only)', (
   })
 
   it('does the same for a key, and also when that camera is the one the picture shows', async () => {
-    render(<Angles groupId="g" sources={sources} program={0} sticky={entry(1)} />)
+    render(<Angles groupId="g" sources={sources} strip={stripFor(sources)} program={0} sticky={entry(1)} />)
     key('1')
     await waitFor(() => expect(saved).toEqual(['entry 0']))
     expect(calls).toEqual([])
   })
 
   it('does nothing extra for the entry camera it already has', async () => {
-    render(<Angles groupId="g" sources={sources} program={0} sticky={entry(1)} />)
+    render(<Angles groupId="g" sources={sources} strip={stripFor(sources)} program={0} sticky={entry(1)} />)
     fireEvent.click(tile(1))
     await Promise.resolve()
     expect(saved).toEqual([])
@@ -69,7 +68,7 @@ describe('a playlist entry playing on PGM (owner decision on #57: save only)', (
 
 describe('a clip on PGM, on its own clip player', () => {
   it('saves the clip camera and does not cut or cue', async () => {
-    render(<Angles groupId="g" sources={sources} program={5} sticky={clip('pgm', 0)} />)
+    render(<Angles groupId="g" sources={sources} strip={stripFor(sources)} program={5} sticky={clip('pgm', 0)} />)
     fireEvent.click(tile(1))
     await waitFor(() => expect(toast).toHaveBeenCalledWith('Clip 5: Camera 2, from the next cue'))
     expect(saved).toEqual(['clip 1'])
@@ -78,31 +77,45 @@ describe('a clip on PGM, on its own clip player', () => {
 })
 
 describe('a clip on PRV', () => {
-  it('cues it again on PRV with the new camera, then saves it', async () => {
-    const order: string[] = []
-    const recue = vi.fn(async (i: number) => void order.push(`recue ${i}`))
-    const sticky = clip('prv', 0, recue)
-    sticky.clip!.save = (i) => void order.push(`save ${i}`)
-    render(<Angles groupId="g" sources={sources} program={0} screen="prv" preview={null} prvOnClipPlayer sticky={sticky} />)
+  it('points the clip player at the new camera and does not change the clip\'s own camera', async () => {
+    const recue = vi.fn(async () => {})
+    render(<Angles groupId="g" sources={sources} strip={stripFor(sources)} program={0} screen="prv" sticky={clip('prv', 0, recue)} />)
     fireEvent.click(tile(2))
-    await waitFor(() => expect(toast).toHaveBeenCalledWith('Clip 5: Camera 3'))
-    expect(order).toEqual(['recue 2', 'save 2'])
-    expect(calls).toEqual([]) // no camera shown at a time of its own, nothing cut
+    await waitFor(() => expect(recue).toHaveBeenCalledWith(2))
+    expect(saved).toEqual([])
+    expect(calls).toEqual([]) // PRV's flow is switched where it stands, not cut
+  })
+
+  it('lets the last of several quick clicks win, one request at a time', async () => {
+    const order: string[] = []
+    let release: () => void = () => {}
+    const recue = vi.fn(async (i: number) => {
+      order.push(`start ${i}`)
+      if (i === 1) await new Promise<void>((r) => (release = r))
+      order.push(`end ${i}`)
+    })
+    render(<Angles groupId="g" sources={sources} strip={stripFor(sources)} program={3} screen="prv" sticky={clip('prv', 0, recue)} />)
+    fireEvent.click(tile(1))
+    await waitFor(() => expect(order).toEqual(['start 1']))
+    fireEvent.click(tile(0)) // while the first is in flight
+    fireEvent.click(tile(2))
+    release()
+    await waitFor(() => expect(order).toEqual(['start 1', 'end 1', 'start 2', 'end 2']))
   })
 
   it('saves nothing when the cue is refused, and says why', async () => {
     const recue = vi.fn(async () => {
       throw new Error('409')
     })
-    render(<Angles groupId="g" sources={sources} program={0} screen="prv" prvOnClipPlayer sticky={clip('prv', 0, recue)} />)
+    render(<Angles groupId="g" sources={sources} strip={stripFor(sources)} program={0} screen="prv" sticky={clip('prv', 0, recue)} />)
     fireEvent.click(tile(1))
     await waitFor(() => expect(toast).toHaveBeenCalledWith('Could not show Clip 5 from Camera 2: 409'))
     expect(saved).toEqual([])
   })
 
-  it('does nothing for the camera the clip already has', async () => {
+  it('does nothing for the camera it is already showing', async () => {
     const recue = vi.fn(async () => {})
-    render(<Angles groupId="g" sources={sources} program={0} screen="prv" prvOnClipPlayer sticky={clip('prv', 1, recue)} />)
+    render(<Angles groupId="g" sources={sources} strip={stripFor(sources)} program={1} screen="prv" sticky={clip('prv', 0, recue)} />)
     fireEvent.click(tile(1))
     await Promise.resolve()
     expect(recue).not.toHaveBeenCalled()
@@ -111,7 +124,7 @@ describe('a clip on PRV', () => {
 
 describe('a clip open in edit mode on the replay playhead', () => {
   it('cuts to the camera and saves it', async () => {
-    render(<Angles groupId="g" sources={sources} program={0} sticky={clip('cursor', 0)} />)
+    render(<Angles groupId="g" sources={sources} strip={stripFor(sources)} program={0} sticky={clip('cursor', 0)} />)
     fireEvent.click(tile(2))
     await waitFor(() => expect(toast).toHaveBeenCalledWith('Clip 5: Camera 3'))
     expect(calls).toEqual(['cut 2'])
@@ -119,7 +132,7 @@ describe('a clip open in edit mode on the replay playhead', () => {
   })
 
   it('saves also when the camera is already on air', async () => {
-    render(<Angles groupId="g" sources={sources} program={1} sticky={clip('cursor', 0)} />)
+    render(<Angles groupId="g" sources={sources} strip={stripFor(sources)} program={1} sticky={clip('cursor', 0)} />)
     fireEvent.click(tile(1))
     await waitFor(() => expect(saved).toEqual(['clip 1']))
     expect(calls).toEqual([])
@@ -128,7 +141,7 @@ describe('a clip open in edit mode on the replay playhead', () => {
 
 describe('nothing loaded', () => {
   it('only switches the picture, as before', async () => {
-    render(<Angles groupId="g" sources={sources} program={0} sticky={NO_STICKY} />)
+    render(<Angles groupId="g" sources={sources} strip={stripFor(sources)} program={0} sticky={NO_STICKY} />)
     fireEvent.click(tile(1))
     await waitFor(() => expect(calls).toEqual(['cut 1']))
     expect(saved).toEqual([])
@@ -150,8 +163,11 @@ describe('switchCamera and switchPrvClip', () => {
     expect(r.toast).toBe('Clip 3 in Goals: Camera 2, from the next play')
     expect(saved).toEqual(['entry 1'])
   })
-  it('switchPrvClip skips a camera the clip has', async () => {
-    expect(await switchPrvClip(sources[0]!, clip('prv', 0).clip!)).toEqual({ toast: null })
+  it('switchPrvClip changes the angle without saving it', async () => {
+    const recue = vi.fn(async () => {})
+    expect(await switchPrvClip(sources[1]!, clip('prv', 0, recue).clip!)).toEqual({ toast: null })
+    expect(recue).toHaveBeenCalledWith(1)
+    expect(saved).toEqual([])
   })
 })
 
@@ -196,7 +212,7 @@ describe('stickyFor', () => {
     expect(stickyFor(base({ editClip: c(2, 'cam-b') })).clip).toMatchObject({ where: 'cursor', camera: 1 })
   })
 
-  it('PRV: only the clip on PRV counts, never PGM\'s entry or clip', async () => {
+  it('PRV: the clip on PRV comes first, and PGM\'s own clip never counts', async () => {
     const recuePrv = vi.fn(async () => {})
     const s = stickyFor(base({ screen: 'prv', prvClip: c(2, 'cam-b'), pgmClip: c(1, 'cam-a'), playlist: { open: pl([item('clip:1')]), now: 0 }, recuePrv }))
     expect(s.entry).toBeNull()
@@ -208,7 +224,53 @@ describe('stickyFor', () => {
     expect(stickyFor(base({ screen: 'prv', pgmClip: c(1, 'cam-a') }))).toEqual(NO_STICKY)
   })
 
+  it('PRV: a playlist entry playing on PRV\'s own flow is saved only, as on PGM, and PGM\'s clip and edit clip stay out of it (ADR-0013)', () => {
+    const s = stickyFor(base({ screen: 'prv', playlist: { open: pl([item('clip:1'), item('clip:2', 'cam-c')]), now: 1 }, pgmClip: c(1, 'cam-a'), editClip: c(2, 'cam-b') }))
+    expect(s.clip).toBeNull()
+    expect(s.entry).toMatchObject({ clip: 'Clip 2', playlist: 'Goals', camera: 2 })
+    expect(stickyFor(base({ screen: 'prv', editClip: c(2, 'cam-b') }))).toEqual(NO_STICKY)
+  })
+
   it('a camera that is not in the group reads as no camera', () => {
     expect(stickyFor(base({ pgmClip: c(1, 'gone') })).clip?.camera).toBeNull()
+  })
+})
+
+describe('the outlined tile while a clip player is on program', () => {
+  const CLIP_PLAYER = 3 // after the cameras 0 to 2: a clip player's input is not a camera tile
+  const on = () => [0, 1, 2].filter((i) => tile(i).className.split(' ').includes('on'))
+
+  it('outlines the camera the loaded clip is shown from', () => {
+    render(<Angles groupId="g" sources={sources} strip={stripFor(sources)} program={CLIP_PLAYER} screen="prv" sticky={clip('prv', 1)} />)
+    expect(on()).toEqual([1])
+  })
+
+  it('moves the outline to the next clip\'s camera, also after an angle was clicked on the one before', async () => {
+    const recue = vi.fn(async () => {})
+    const view = render(<Angles groupId="g" sources={sources} strip={stripFor(sources)} program={CLIP_PLAYER} screen="prv" sticky={clip('prv', 0, recue)} />)
+    expect(on()).toEqual([0])
+    fireEvent.click(tile(2)) // changes the angle of clip 1: outlined at once, before the poll
+    await waitFor(() => expect(recue).toHaveBeenCalledWith(2))
+    expect(on()).toEqual([2])
+    // The next clip is loaded, from camera 1: the click's leftover must not keep camera 2 outlined.
+    view.rerender(<Angles groupId="g" sources={sources} strip={stripFor(sources)} program={CLIP_PLAYER} screen="prv" sticky={{ entry: null, clip: { name: 'Clip 6', camera: 1, where: 'prv', save: save('clip'), recue } }} />)
+    expect(on()).toEqual([1])
+  })
+
+  it('outlines the camera of the playlist entry that is playing, and follows it to the next entry', () => {
+    const view = render(<Angles groupId="g" sources={sources} strip={stripFor(sources)} program={CLIP_PLAYER} sticky={entry(2)} />)
+    expect(on()).toEqual([2])
+    view.rerender(<Angles groupId="g" sources={sources} strip={stripFor(sources)} program={CLIP_PLAYER} sticky={{ clip: null, entry: { clip: 'Clip 4', playlist: 'Goals', camera: 0, save: save('entry') } }} />)
+    expect(on()).toEqual([0])
+  })
+
+  it('leaves a camera the operator cut to outlined, whatever is still loaded', () => {
+    render(<Angles groupId="g" sources={sources} strip={stripFor(sources)} program={2} screen="prv" sticky={clip('prv', 1)} />)
+    expect(on()).toEqual([2])
+  })
+
+  it('does not take a clip that is only open on the playhead for the picture', () => {
+    render(<Angles groupId="g" sources={sources} strip={stripFor(sources)} program={2} sticky={clip('cursor', 0)} />)
+    expect(on()).toEqual([2])
   })
 })

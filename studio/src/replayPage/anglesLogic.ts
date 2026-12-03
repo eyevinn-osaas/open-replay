@@ -1,34 +1,5 @@
 import type { ReplaySource } from '../lib/replayApi'
 
-export const TILE_MAX = 184
-export const TILE_GAP = 10
-
-/** Tile width in px: 184 at most; when the row is too narrow every tile shrinks to the same width. */
-export function tileWidth(rowWidth: number, n: number): number {
-  if (n <= 0) return TILE_MAX
-  return Math.min(TILE_MAX, (rowWidth - TILE_GAP * (n - 1)) / n)
-}
-
-export const TILE_FILL_MAX = 360
-
-/**
- * Tile width in px when the tiles fill the panel (both screens showing). Tries 1 to n rows and keeps the widest 16:10
- * tile that fits the row width and the panel height: at most 360, never under today's one-row `tileWidth`. A tie goes
- * to fewer rows.
- */
-export function tileFill(rowWidth: number, height: number, n: number): number {
-  const floor = tileWidth(rowWidth, n)
-  if (n <= 0 || rowWidth <= 0 || height <= 0) return floor
-  let best = floor
-  for (let rows = 1; rows <= n; rows++) {
-    const perRow = Math.ceil(n / rows)
-    const byWidth = (rowWidth - TILE_GAP * (perRow - 1)) / perRow
-    const byHeight = ((height - TILE_GAP * (rows - 1)) / rows) * 1.6
-    best = Math.max(best, Math.min(byWidth, byHeight, TILE_FILL_MAX))
-  }
-  return best
-}
-
 /**
  * What a camera switch also changes (#57): the playlist entry playing on PGM and the clip that is loaded. Both null: nothing is loaded.
  * `camera` is the loaded thing's camera as an index in the sources, or null when it is none of the group's cameras.
@@ -55,7 +26,7 @@ export const cutsPicture = (s: Sticky): boolean => s.entry === null && s.clip?.w
 /**
  * The one function every camera click on PGM goes through. With a playlist entry playing on PGM, or a clip on PGM's clip player, the
  * camera is saved and the picture is left alone (a player on program is never cued again, ADR-0002; the owner's decision on #57).
- * Otherwise the camera is cut straight to program (the preview is left as it is), and a clip open in edit mode gets the camera too.
+ * Otherwise the camera is cut straight to the flow's program, and a clip open in edit mode gets the camera too.
  * The camera is also saved when it is already on air.
  */
 export async function switchCamera(
@@ -85,24 +56,36 @@ export async function switchCamera(
   return { toast: null, cut }
 }
 
-/**
- * A camera click with PRV active and a clip on PRV's clip player: the clip is cued again there with the new camera, then its camera
- * is saved. PRV is not on air, so cueing it is allowed. Nothing happens when the clip already has that camera.
- */
-export async function switchPrvClip(source: ReplaySource, clip: NonNullable<Sticky['clip']>): Promise<{ toast: string | null }> {
-  if (clip.camera === source.index) return { toast: null }
-  await clip.recue?.(source.index)
-  clip.save(source.index)
-  return { toast: `${clip.name}: ${source.label}` }
+let busy: Promise<void> | null = null
+let waiting: (() => Promise<unknown>) | null = null
+
+/** One request at a time, and the last click wins: clicks made while one is in flight are replaced by the newest, which runs after it. */
+function latestWins(job: () => Promise<unknown>): Promise<void> {
+  if (busy) {
+    waiting = job
+    return busy
+  }
+  busy = (async () => {
+    try {
+      await job()
+      while (waiting) {
+        const next = waiting
+        waiting = null
+        await next()
+      }
+    } finally {
+      busy = null
+    }
+  })()
+  return busy
 }
 
 /**
- * A camera click with PRV active: PRV shows that camera (at a time of its own, on clip player B when the replay has one).
- * It is never taken, so the program is not touched.
+ * A camera click with PRV active and a clip on PRV's clip player: the player is pointed at that camera where it stands, so the
+ * clip keeps playing from the same moment. The clip's own camera is not changed: saving another angle is a separate action.
+ * Rapid clicks do not queue up: the last one wins.
  */
-export async function previewCamera(groupId: string, source: ReplaySource, shown: number | null, api: { show: (g: string, i: number) => Promise<unknown> }): Promise<{ stoppedPlaylist: boolean; player: 'a' | 'b' | null }> {
-  if (source.index === shown) return { stoppedPlaylist: false, player: null }
-  const r = await api.show(groupId, source.index)
-  const player = typeof r === 'object' && r !== null && 'player' in r && (r.player === 'a' || r.player === 'b') ? r.player : null
-  return { stoppedPlaylist: typeof r === 'object' && r !== null && 'stoppedPlaylist' in r && r.stoppedPlaylist === true, player }
+export async function switchPrvClip(source: ReplaySource, clip: NonNullable<Sticky['clip']>): Promise<{ toast: string | null }> {
+  await latestWins(async () => void (await clip.recue?.(source.index)))
+  return { toast: null }
 }
