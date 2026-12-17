@@ -9,7 +9,7 @@ import { fitChips } from './fitChips'
 import { RpIcon, ask, modal, toast } from './overlays'
 import { channelsPlayed, chipTitle, clipOf, effectiveSpeed, clips as clipsText, entryMs, isOn, nextAfterMove, nextAfterRemove, nextPlaylistName, passMark, playedMs, segmentFills, totalMs } from './playlistTabLogic'
 import { isCued, mmss } from './quickLogic'
-import { startPlaylistExport, useExporting } from './playlistExport'
+import { startPlaylistExport } from './playlistExport'
 import { TimesFooter } from './TimesFooter'
 import { RowName } from './RowName'
 import { RowMenu } from './RowMenu'
@@ -21,6 +21,7 @@ import { AngleMenu } from './AngleMenu'
 import { SpeedMenu } from './SpeedMenu'
 import { nextCamera, type CameraChoice } from './angleMenuLogic'
 import { usePageKeys } from './pageKeys'
+import { useKeyTitle, useShortcuts } from './useShortcuts'
 import { useArmedDelete } from './useArmedDelete'
 import './playlistTab.css'
 
@@ -143,8 +144,15 @@ export function PlaylistTab({ client, clipping, groupId, cameraName, cameras = N
     if (!items.length) return
     ask({ title: 'Clear the playlist?', text: 'The clips stay under Clips.', ok: 'Clear', danger: true }, () => ctl.clear())
   }
-  const exporting = useExporting()
   const exportPlaylist = () => open && startPlaylistExport(open.id)
+  // The keys of the buttons below; they work while this tab is open. Export only where its button is enabled.
+  useShortcuts({
+    cuePlaylist: cue,
+    playPlaylist: () => (running ? undefined : ctl.play(selIdx ?? undefined)),
+    stopPlaylist: () => (running ? void ctl.stop() : undefined),
+    exportPlaylist: () => void (open && items.length > 0 ? exportPlaylist() : undefined),
+  })
+  const keyTitle = useKeyTitle()
   // `+ Add another angle`: a new clip from the next camera, put in as a new entry right below this one with its speed and Tracks; it is selected and scrolled into view.
   const [reveal, setReveal] = useState<number | null>(null)
   const listRef = useRef<HTMLDivElement>(null)
@@ -324,14 +332,14 @@ export function PlaylistTab({ client, clipping, groupId, cameraName, cameras = N
         <button type="button" onClick={clear}>
           <RpIcon name="bin" /> Clear
         </button>
-        <button type="button" id="exportPl" disabled={exporting !== null || !open || items.length === 0} title="Make an MP4 of the playlist: enabled entries, each at its speed and audio. Takes as long as the playlist plays." onClick={exportPlaylist}>
-          <RpIcon name="save" /> {exporting !== null ? `Exporting… ${exporting} %` : 'Export'}
+        <button type="button" id="exportPl" disabled={!open || items.length === 0} title={keyTitle('Add an MP4 of the playlist to the export list in the Output panel: enabled entries, each at its speed and audio. Takes as long as the playlist plays.', 'exportPlaylist')} onClick={exportPlaylist}>
+          <RpIcon name="save" /> Export
         </button>
         <span className="sp" />
-        <button type="button" id="cuePl" className={cued ? 'on' : ''} title="Park the output on the Next clip's first frame, ready to roll" onClick={cue}>
+        <button type="button" id="cuePl" className={cued ? 'on' : ''} title={keyTitle("Park the output on the Next clip's first frame, ready to roll", 'cuePlaylist')} onClick={cue}>
           <RpIcon name="cue" size={14} /> {cued ? 'Cued' : 'Cue'}
         </button>
-        <button type="button" id="playPl" className="teal" onClick={running ? () => void ctl.stop() : () => ctl.play(selIdx ?? undefined)}>
+        <button type="button" id="playPl" className="teal" title={keyTitle(running ? 'Stop the playlist' : 'Play the playlist', running ? 'stopPlaylist' : 'playPlaylist')} onClick={running ? () => void ctl.stop() : () => ctl.play(selIdx ?? undefined)}>
           {running ? (
             <>
               <RpIcon name="stop" /> Stop
