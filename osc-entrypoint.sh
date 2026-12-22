@@ -24,7 +24,13 @@ fi
 # === Port ===
 export PORT="${PORT:-8080}"
 
-# The app has no public-URL variable (the Studio calls its own origin), and API_KEY stays
-# unset: the Studio sends no key and the platform proxy already closes the instance.
+# === OSC_HOSTNAME -> PUBLIC_URL ===
+# Open Replay's own public address (no path). Import from local disk needs it: Strom downloads
+# the uploaded file from <PUBLIC_URL>/api/v1/local-files/<token>. An explicit PUBLIC_URL wins.
+if [ -n "$OSC_HOSTNAME" ]; then
+  export PUBLIC_URL="${PUBLIC_URL:-https://$OSC_HOSTNAME}"
+fi
+
+# API_KEY stays unset: the Studio sends no key and the platform proxy already closes the instance.
 
 exec "$@"
